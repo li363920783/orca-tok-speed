@@ -1,0 +1,63 @@
+{
+  "manifestVersion": 2,
+  "id": "tok-speed",
+  "name": "模型速度 tok/s",
+  "version": "0.1.0",
+  "description": "在 Orca 右栏和状态栏实时显示每个大模型请求的生成速度（tok/s）。数据来自本机 magpie 网关：进行中请求按运行中的 token 估计计算实时速率，完成的请求用精确输出 token ÷ 解码耗时。Live tok/s for every model request in the Orca panel and status bar, read from the local magpie gateway.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "tok-speed",
+        "title": "模型速度 tok/s",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "tok-speed",
+        "icon": "gauge",
+        "text": "tok/s",
+        "tone": "neutral",
+        "tooltip": "模型生成速度"
+      }
+    ],
+    "settings": [
+      {
+        "key": "gatewayUrl",
+        "title": "magpie 网关地址",
+        "type": "string",
+        "default": "http://127.0.0.1:3425",
+        "placeholder": "http://127.0.0.1:3425",
+        "description": "本机 LLM 网关（Claude Code 的 ANTHROPIC_BASE_URL），读取 /v1/magpie/trace"
+      },
+      {
+        "key": "refreshMs",
+        "title": "刷新间隔（毫秒）",
+        "type": "integer",
+        "default": 2000,
+        "minimum": 1000,
+        "maximum": 60000,
+        "description": "每次轮询拉取一次 trace（约 400KB），不建议低于 2000"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    }
+  ],
+  "license": "MIT",
+  "author": {
+    "name": "Morin Li",
+    "url": "https://github.com/li363920783"
+  },
+  "repository": "https://github.com/li363920783/orca-tok-speed"
+}
