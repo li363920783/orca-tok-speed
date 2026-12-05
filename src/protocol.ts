@@ -26,6 +26,29 @@ export type TokRow = {
   startedAt: number
 }
 
+/** magpie's own rollups: `today`, the last 7 days, the last 30. */
+export type UsagePeriod = 'today' | '7d' | '30d'
+
+/** What the gateway was asked to do in a period, as magpie prices it. */
+export type TokUsage = {
+  period: UsagePeriod
+  since: string
+  calls: number
+  input: number
+  output: number
+  cacheRead: number
+  /** USD. */
+  cost: number
+  /** Calls magpie could not price. */
+  unpriced: number
+  sessionCount: number
+  /** The five costliest `provider/model` routes. */
+  models: { name: string; calls: number; cost: number }[]
+  /** The five busiest callers. */
+  agents: { name: string; calls: number }[]
+  fetchedAt: number
+}
+
 export type TokSnapshot = {
   ok: boolean
   /** Why there are no rows: the gateway did not answer, or answered with something else. */
@@ -37,6 +60,10 @@ export type TokSnapshot = {
   /** Sum of the live rates of every streaming call. */
   totalLive: number | null
   gateway: string
+  /** Today's usage, refreshed at most once a minute; null when the gateway has none. */
+  usage?: TokUsage | null
+  /** magpie's one-line quota text, '' when it has none. */
+  quota?: string
   fetchedAt: number
 }
 
@@ -44,6 +71,8 @@ declare module 'orca' {
   interface PluginRequests {
     /** The current speed of every model call the gateway knows about. */
     'toks.snapshot': { output: TokSnapshot }
+    /** Usage for one period; 7d and 30d are fetched only when asked for. */
+    'toks.usage': { input: { period: UsagePeriod }; output: TokUsage | null }
   }
   interface PluginPanelEvents {
     /** Posted to every open panel after each poll. */

@@ -1,7 +1,22 @@
 // `orca plugin test .` runs this in Node with the same runtime and checks Orca uses.
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
-import type { TokSnapshot } from './protocol'
+import type { TokSnapshot, TokUsage } from './protocol'
+
+const today: TokUsage = {
+  period: 'today',
+  since: '2026-12-05T00:00:00+08:00',
+  calls: 4910,
+  input: 351_641_781,
+  output: 5_584_102,
+  cacheRead: 441_661_695,
+  cost: 90.2469,
+  unpriced: 0,
+  sessionCount: 80,
+  models: [{ name: 'kodo2/deepseek-v4.1-flash-1017', calls: 4702, cost: 57.12 }],
+  agents: [{ name: 'claude', calls: 4640 }],
+  fetchedAt: 1
+}
 
 const streaming: TokSnapshot = {
   ok: true,
@@ -9,6 +24,8 @@ const streaming: TokSnapshot = {
   fetchedAt: 1,
   activeCount: 2,
   totalLive: 160,
+  usage: today,
+  quota: 'opencode-go 5h 0% 7d 100% Month 50%',
   rows: [
     {
       id: 'a',
@@ -72,6 +89,36 @@ test('shows live rates, thinking state and finished calls', async () => {
   assert.ok(badges.some((text) => text.includes('120')), `live badge, got ${badges.join(' | ')}`)
   assert.ok(badges.includes('思考中'), `thinking badge, got ${badges.join(' | ')}`)
   assert.ok(badges.some((text) => text.includes('180')), `decode badge, got ${badges.join(' | ')}`)
+
+  assert.ok(view.find({ text: '$90.25' }), 'today cost drawn')
+  assert.ok(view.find({ text: /4,910 次调用/ }), 'calls drawn')
+  assert.ok(view.find({ text: /输出 5\.58M/ }), 'tokens drawn')
+  assert.ok(view.find({ text: /kodo2\/deepseek-v4\.1-flash-1017/ }), 'top model drawn')
+  assert.ok(view.find({ text: /5h 0% 7d 100%/ }), 'quota drawn')
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('another period is fetched from the worker when its button is pressed', async () => {
+  const asked: string[] = []
+  const host = mockHost({
+    requests: {
+      'toks.snapshot': streaming,
+      'toks.usage': (input) => {
+        asked.push(input.period)
+        return input.period === '7d' ? { ...today, period: '7d', calls: 30123, cost: 512.5 } : null
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+
+  await view.press({ type: 'Button', text: '7 天' })
+  assert.deepEqual(asked, ['7d'])
+  assert.ok(view.find({ text: '$512.50' }), 'week cost drawn')
+  assert.ok(view.find({ text: /30,123 次调用/ }), 'week calls drawn')
+  assert.equal(view.find({ text: '$90.25' }), null, 'today replaced')
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

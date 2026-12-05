@@ -17,12 +17,38 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { TokRow, TokSnapshot } from './protocol'
+import type { TokRow, TokSnapshot, TokUsage, UsagePeriod } from './protocol'
 
 /** What the worker last reported; null until it answers. */
 const snapshot = atom<TokSnapshot | null>(null)
+/** The usage the 用量 section shows: today's, or another period once it is picked. */
+const usage = atom<TokUsage | null>(null)
+const period = atom<UsagePeriod>('today')
+const usageBusy = atom(false)
+
+const PERIOD_LABEL: Record<UsagePeriod, string> = { today: '今日', '7d': '7 天', '30d': '30 天' }
 
 const decimals = (n: number) => (n >= 100 ? Math.round(n).toString() : n.toFixed(1))
+const money = (n: number) => `$${n.toFixed(2)}`
+const count = (n: number) => Math.round(n).toLocaleString('en-US')
+
+function compact(n: number): string {
+  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`
+  return String(Math.round(n))
+}
+
+function choose(next: UsagePeriod): void {
+  set(period, next)
+  set(usageBusy, true)
+  void plugin.request('toks.usage', { period: next }).then(
+    (answer) => {
+      set(usage, answer)
+      set(usageBusy, false)
+    },
+    () => set(usageBusy, false)
+  )
+}
 
 function badger(row: TokRow) {
   if (row.phase === 'streaming' && row.live !== null) return `⚡ ${decimals(row.live)} tok/s`
@@ -63,8 +89,89 @@ function RowView({ row }: { row: TokRow }) {
 }
 
 export function setup(ctx: PanelContext): void {
-  ctx.subscriptions.push(plugin.on('toks.changed', (payload) => set(snapshot, payload)))
-  void plugin.request('toks.snapshot').then((answer) => set(snapshot, answer), () => undefined)
+  ctx.subscriptions.push(
+    plugin.on('toks.changed', (payload) => {
+      set(snapshot, payload)
+      if (read(period) === 'today') set(usage, payload.usage ?? null)
+    })
+  )
+  void plugin.request('toks.snapshot').then(
+    (answer) => {
+      set(snapshot, answer)
+      set(usage, answer.usage ?? null)
+    },
+    () => undefined
+  )
+}
+
+function UsageSection({ quota }: { quota: string }) {
+  const current = read(usage)
+  const selected = read(period)
+  const busy = read(usageBusy)
+
+  return (
+    <Stack gap="sm">
+      <Separator />
+      <Row justify="between" align="center">
+        <Text muted size="xs" weight="medium">
+          用量
+        </Text>
+        <Row gap="xs">
+          {(Object.keys(PERIOD_LABEL) as UsagePeriod[]).map((key) => (
+            <Button
+              key={key}
+              size="xs"
+              variant={key === selected ? 'outline' : 'ghost'}
+              disabled={key === selected}
+              onPress={() => choose(key)}
+            >
+              {PERIOD_LABEL[key]}
+            </Button>
+          ))}
+        </Row>
+      </Row>
+      {busy ? (
+        <Spinner label="读取用量" labelHidden={false} />
+      ) : current === null ? (
+        <Text muted size="xs">
+          网关没有返回用量数据
+        </Text>
+      ) : (
+        <Stack gap="xs">
+          <Row justify="between" align="center" gap="sm">
+            <Text weight="medium">{money(current.cost)}</Text>
+            <Text muted size="xs">
+              {count(current.calls)} 次调用
+              {current.unpriced > 0 ? `（${count(current.unpriced)} 次未计价）` : ''} · {count(current.sessionCount)} 个会话
+            </Text>
+          </Row>
+          <Text muted size="xs">
+            输入 {compact(current.input)} · 输出 {compact(current.output)} · 缓存读 {compact(current.cacheRead)} tok
+          </Text>
+          {current.models.map((model) => (
+            <Row key={model.name} justify="between" align="center" gap="sm">
+              <Text size="xs" truncate>
+                {model.name}
+              </Text>
+              <Text muted size="xs">
+                {count(model.calls)} 次 · {money(model.cost)}
+              </Text>
+            </Row>
+          ))}
+          {current.agents.length > 0 ? (
+            <Text muted size="xs">
+              调用方：{current.agents.map((agent) => `${agent.name} ${count(agent.calls)}`).join(' · ')}
+            </Text>
+          ) : null}
+          {quota ? (
+            <Text muted size="xs">
+              配额：{quota}
+            </Text>
+          ) : null}
+        </Stack>
+      )}
+    </Stack>
+  )
 }
 
 export default function Panel() {
@@ -126,6 +233,8 @@ export default function Panel() {
           ))}
         </Stack>
       ) : null}
+
+      <UsageSection quota={data.quota ?? ''} />
 
       <Row justify="between" align="center">
         <Button

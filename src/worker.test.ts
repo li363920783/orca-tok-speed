@@ -4,6 +4,8 @@ import * as main from './worker'
 
 // The status-bar poll would otherwise race these fetch stubs with an initial tick.
 main.setPollingEnabled(false)
+// The click command would otherwise shell out to the Orca CLI.
+main.setExternalCliEnabled(false)
 
 const realFetch = globalThis.fetch
 
@@ -15,6 +17,36 @@ function stubTrace(routes: unknown[]): void {
     status: 200,
     json: async () => ({ routes })
   })) as unknown as typeof fetch
+}
+
+const USAGE = {
+  since: '2026-12-05T00:00:00+08:00',
+  calls: 4910,
+  input: 351_641_781,
+  output: 5_584_102,
+  cache_read: 441_661_695,
+  cost: 90.2469,
+  unpriced: 0,
+  sessionCount: 80,
+  models: [
+    { provider: 'kodo2', model: 'deepseek-v4.1-flash-1017', calls: 4702, cost: 57.12 },
+    { provider: 'kodo', model: 'glm-5.3', calls: 291, cost: 27.66 }
+  ],
+  agents: [
+    { id: 'claude', calls: 4640 },
+    { id: 'hermes', calls: 347 }
+  ]
+}
+
+/** Answers trace, usage and statusline the way magpie does; keeps the URLs it was asked for. */
+function stubGateway(usage: unknown, statusline: string, urls: string[]): void {
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input)
+    urls.push(url)
+    if (url.includes('/v1/magpie/usage')) return { ok: true, status: 200, json: async () => usage }
+    if (url.includes('/v1/magpie/statusline')) return { ok: true, status: 200, text: async () => statusline }
+    return { ok: true, status: 200, json: async () => ({ routes: [] }) }
+  }) as unknown as typeof fetch
 }
 
 test('reads live speed from the gateway running token estimate', async () => {
@@ -140,6 +172,46 @@ test('polls on its own and updates the status bar', async () => {
     await worker.deactivate()
   } finally {
     main.setPollingEnabled(false)
+    globalThis.fetch = realFetch
+  }
+})
+
+test('today usage rides the snapshot, other periods are fetched on request, the command refreshes', async () => {
+  try {
+    const urls: string[] = []
+    stubGateway(USAGE, 'opencode-go 5h 0% 7d 100% Month 50%', urls)
+    const host = mockHost({ settings: { gatewayUrl: 'http://gw.test' } })
+    const worker = await mountWorker(main, { host })
+
+    const view = await worker.request('toks.snapshot')
+    assert.equal(view.ok, true)
+    assert.equal(view.usage?.calls, 4910)
+    assert.equal(view.usage?.cost, 90.2469)
+    assert.equal(view.usage?.models[0]?.name, 'kodo2/deepseek-v4.1-flash-1017')
+    assert.equal(view.usage?.agents[0]?.name, 'claude')
+    assert.equal(view.quota, 'opencode-go 5h 0% 7d 100% Month 50%')
+
+    // A second poll inside the minute reuses the cached usage; a panel may ask for another period.
+    const before = urls.filter((url) => url.includes('/usage')).length
+    await worker.request('toks.snapshot')
+    assert.equal(urls.filter((url) => url.includes('/usage')).length, before, 'cached')
+    const week = await worker.request('toks.usage', { period: '7d' })
+    assert.equal(week?.period, '7d')
+    const bogus = await worker.request('toks.usage', { period: 'last-year' } as never)
+    assert.equal(bogus?.period, 'today', 'an unknown period falls back to today')
+
+    const answer = await worker.command('tok-speed.usage')
+    assert.match(String(answer), /\$90\.25/)
+    const calls = host.callsOf('statusBar.update') as { id: string; text: string; tooltip: string }[]
+    assert.equal(calls.at(-1)?.id, 'tok-speed')
+    assert.ok(calls.at(-1)?.text.includes('$90.25'), `status bar shows cost, got ${calls.at(-1)?.text}`)
+    assert.ok(calls.at(-1)?.tooltip.includes('4910'), 'tooltip shows calls')
+    assert.ok(worker.posts.some((post) => post.event === 'toks.changed'), 'panel told')
+    // magpie answers an unknown period with its 30-day rollup, so every request names a known one.
+    const periods = urls.filter((url) => url.includes('/usage')).map((url) => url.split('period=')[1])
+    assert.deepEqual([...new Set(periods)].sort(), ['7d', 'today'])
+    await worker.deactivate()
+  } finally {
     globalThis.fetch = realFetch
   }
 })
