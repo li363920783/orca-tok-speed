@@ -24,6 +24,8 @@ export type TokRow = {
   /** Epoch ms of the call's last streaming activity. */
   lastAt: number
   startedAt: number
+  /** `host:port` of the gateway that served it, so rows from several machines can be told apart. */
+  gateway: string
 }
 
 /** magpie's own rollups: `today`, the last 7 days, the last 30. */
@@ -49,6 +51,17 @@ export type TokUsage = {
   fetchedAt: number
 }
 
+/** One of the configured gateways, and what happened when it was asked. */
+export type TokGateway = {
+  url: string
+  /** Whether /v1/magpie/trace answered. */
+  ok: boolean
+  /** Why the trace request failed. */
+  error?: string
+  /** Why its usage could not be read, when the trace itself worked. */
+  usageError?: string
+}
+
 export type TokSnapshot = {
   ok: boolean
   /** Why there are no rows: the gateway did not answer, or answered with something else. */
@@ -57,12 +70,15 @@ export type TokSnapshot = {
   rows: TokRow[]
   /** Rows still streaming, thinking included. */
   activeCount: number
-  /** Sum of the live rates of every streaming call. */
+  /** Sum of the live rates of every streaming call, across every gateway. */
   totalLive: number | null
+  /** Every configured gateway, comma separated. */
   gateway: string
-  /** Today's usage, refreshed at most once a minute; null when the gateway has none. */
+  /** Each configured gateway and whether it answered. */
+  gateways: TokGateway[]
+  /** Today's usage summed over the gateways, refreshed at most once a minute; null when none has any. */
   usage?: TokUsage | null
-  /** magpie's one-line quota text, '' when it has none. */
+  /** magpie's quota text, one line per gateway (labelled when there are several); '' when it has none. */
   quota?: string
   fetchedAt: number
 }

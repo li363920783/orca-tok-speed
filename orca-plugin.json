@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "tok-speed",
   "name": "模型速度 tok/s",
-  "version": "0.2.0",
-  "description": "在 Orca 右栏和状态栏实时显示每个大模型请求的生成速度（tok/s），并显示网关统计的用量（今日/7 天/30 天的花费、调用数、token、Top 模型、配额）。数据来自本机 magpie 网关：进行中请求按运行中的 token 估计计算实时速率，完成的请求用精确输出 token ÷ 解码耗时。Live tok/s and usage (cost, calls, tokens, quota) for model requests in the Orca panel and status bar, read from the local magpie gateway.",
+  "version": "0.3.0",
+  "description": "在 Orca 右栏和状态栏实时显示每个大模型请求的生成速度（tok/s），并显示网关统计的用量（今日/7 天/30 天的花费、调用数、token、Top 模型、配额）。数据来自 magpie 网关（可填多个地址，多机器汇总）：进行中请求按运行中的 token 估计计算实时速率，完成的请求用精确输出 token ÷ 解码耗时。Live tok/s and usage (cost, calls, tokens, quota) for model requests in the Orca panel and status bar, read from the local magpie gateway.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -39,11 +39,11 @@
     "settings": [
       {
         "key": "gatewayUrl",
-        "title": "magpie 网关地址",
+        "title": "magpie 网关地址（多个用逗号分隔）",
         "type": "string",
         "default": "http://127.0.0.1:3425",
-        "placeholder": "http://127.0.0.1:3425",
-        "description": "本机 LLM 网关（Claude Code 的 ANTHROPIC_BASE_URL），读取 /v1/magpie/trace"
+        "placeholder": "http://127.0.0.1:3425, http://100.64.0.1:3425",
+        "description": "magpie 网关地址（Claude Code 的 ANTHROPIC_BASE_URL），读取 /v1/magpie/trace；多台机器各有网关时把地址都填进来，多个用逗号分隔（最多 8 个），面板的 tok/s 和用量按各网关相加汇总"
       },
       {
         "key": "refreshMs",

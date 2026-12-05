@@ -58,7 +58,9 @@ function badger(row: TokRow) {
 }
 
 function RowView({ row }: { row: TokRow }) {
-  const sub = [row.folder, row.effort ? `effort ${row.effort}` : null, row.provider].filter(Boolean).join(' · ')
+  const sub = [row.gateway, row.folder, row.effort ? `effort ${row.effort}` : null, row.provider]
+    .filter(Boolean)
+    .join(' · ')
   return (
     <Stack gap="xs">
       <Row justify="between" gap="sm">
@@ -163,11 +165,13 @@ function UsageSection({ quota }: { quota: string }) {
               调用方：{current.agents.map((agent) => `${agent.name} ${count(agent.calls)}`).join(' · ')}
             </Text>
           ) : null}
-          {quota ? (
-            <Text muted size="xs">
-              配额：{quota}
-            </Text>
-          ) : null}
+          {quota
+            ? quota.split('\n').map((line) => (
+                <Text muted size="xs" key={line}>
+                  配额：{line}
+                </Text>
+              ))
+            : null}
         </Stack>
       )}
     </Stack>
@@ -202,6 +206,9 @@ export default function Panel() {
 
   const active = data.rows.filter((row) => row.phase !== 'done')
   const done = data.rows.filter((row) => row.phase === 'done')
+  // Two machines can hand out the same route id, so a row's key carries its gateway.
+  const keyOf = (row: TokRow) => `${row.gateway}:${row.id}`
+  const broken = data.gateways.filter((gateway) => !gateway.ok || gateway.usageError)
 
   return (
     <Stack gap="md">
@@ -217,7 +224,7 @@ export default function Panel() {
       ) : (
         <Stack gap="sm">
           {active.map((row) => (
-            <RowView row={row} key={row.id} />
+            <RowView row={row} key={keyOf(row)} />
           ))}
         </Stack>
       )}
@@ -229,7 +236,7 @@ export default function Panel() {
             最近完成（精确：输出 token ÷ 解码耗时）
           </Text>
           {done.map((row) => (
-            <RowView row={row} key={row.id} />
+            <RowView row={row} key={keyOf(row)} />
           ))}
         </Stack>
       ) : null}
@@ -246,9 +253,16 @@ export default function Panel() {
           刷新
         </Button>
         <Text muted size="xs">
-          {data.gateway} · {data.activeCount} 个进行中
+          {data.gateways.length} 个网关 · {data.activeCount} 个进行中
         </Text>
       </Row>
+      {broken.map((gateway) => (
+        <Text muted size="xs" key={gateway.url}>
+          {gateway.ok
+            ? `${gateway.url} 的用量读不到：${gateway.usageError}`
+            : `连不上 ${gateway.url}：${gateway.error ?? ''}`}
+        </Text>
+      ))}
     </Stack>
   )
 }

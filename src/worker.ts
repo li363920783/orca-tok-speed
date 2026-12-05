@@ -9,10 +9,14 @@
 //
 // The same gateway's /v1/magpie/usage has the cost and token rollups (38 KB for today, 655 KB for
 // 7 days, 1.4 MB for 30), and /v1/magpie/statusline the quota line (49 bytes).
+//
+// Several machines may each run their own magpie, so the `gatewayUrl` setting takes a list of
+// addresses. Every poll asks all of them at once, each request with its own timeout; one that does
+// not answer is reported, never allowed to fail the snapshot or hide the others.
 import { execFile } from 'node:child_process'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { TokRow, TokSnapshot, TokUsage, UsagePeriod } from './protocol'
+import type { TokGateway, TokRow, TokSnapshot, TokUsage, UsagePeriod } from './protocol'
 
 const STATUS_BAR_ID = 'tok-speed'
 const COMMAND_ID = 'tok-speed.usage'
@@ -23,8 +27,12 @@ const MIN_REFRESH_MS = 1000
 const DONE_ROWS = 6
 /** A call whose byte clock has not moved this long is waiting on the model, not streaming. */
 const STALE_MS = 8000
-/** Today's usage rides the poll, but is refetched at most this often. */
+/** Today's usage rides the poll, but is refetched at most this often, per gateway. */
 const USAGE_TTL_MS = 60_000
+/** One gateway that hangs must not hold the poll: every request gives up after this. */
+const REQUEST_TIMEOUT_MS = 4000
+/** More addresses than this in the setting are ignored. */
+const MAX_GATEWAYS = 8
 const PERIODS: UsagePeriod[] = ['today', '7d', '30d']
 
 type Route = {
@@ -54,6 +62,9 @@ type Trace = { routes?: Route[] }
 /** Last sample per route, so the next poll can turn it into a rate. */
 type Sample = { estTok: number; contentAt: number; live: number | null; peak: number | null }
 
+/** One gateway's today usage, kept for USAGE_TTL_MS. */
+type UsageEntry = { at: number; usage: TokUsage | null; quota: string; error: string }
+
 let timer: ReturnType<typeof setInterval> | undefined
 let settingsSub: { dispose(): void } | undefined
 let cmdSub: { dispose(): void } | undefined
@@ -61,9 +72,11 @@ let stopped = false
 let polling = true
 let externalCli = true
 let samples = new Map<string, Sample>()
-let lastError = ''
+/** The last trace error logged per gateway, so a flapping one is not logged every poll. */
+const lastError = new Map<string, string>()
 let lastUsageError = ''
-let usageCache: { gateway: string; at: number; usage: TokUsage | null; quota: string } | null = null
+/** Today's usage and quota per gateway, each good for USAGE_TTL_MS. */
+let usageCache = new Map<string, UsageEntry>()
 
 /** Orca or the tests turn the poll off; the panel still answers on request. */
 export function setPollingEnabled(enabled: boolean): void {
@@ -90,7 +103,12 @@ function startedAt(route: Route): number {
   return Number.isFinite(t) ? t : Date.now()
 }
 
-function toRow(route: Route, prev: Sample | undefined, now = Date.now()): { row: TokRow; sample: Sample } {
+function toRow(
+  route: Route,
+  prev: Sample | undefined,
+  gateway: string,
+  now = Date.now()
+): { row: TokRow; sample: Sample } {
   const id = String(route.id ?? route.seq ?? `${route.session}-${route.time}`)
   const done = route.done === true
   const est = route.estTok ?? 0
@@ -132,13 +150,39 @@ function toRow(route: Route, prev: Sample | undefined, now = Date.now()): { row:
       peak: sample.peak,
       out: done ? (route.out ?? null) : streaming ? est : null,
       lastAt: done ? startedAt(route) + (route.ms ?? 0) : at || startedAt(route),
-      startedAt: startedAt(route)
+      startedAt: startedAt(route),
+      gateway
     }
   }
 }
 
-async function readTrace(gateway: string, signal: AbortSignal): Promise<Trace> {
-  const response = await fetch(`${gateway.replace(/\/+$/, '')}/v1/magpie/trace`, { signal })
+const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+
+/** The setting's value as a list: comma, newline or space separated, no trailing slash, no repeats. */
+export function parseGateways(raw: string): string[] {
+  const seen = new Set<string>()
+  const bases: string[] = []
+  for (const part of raw.split(/[\s,]+/)) {
+    const base = part.trim().replace(/\/+$/, '')
+    if (base === '' || seen.has(base)) continue
+    seen.add(base)
+    bases.push(base)
+    if (bases.length >= MAX_GATEWAYS) break
+  }
+  return bases.length > 0 ? bases : [DEFAULT_GATEWAY]
+}
+
+/** `host:port`, the short tag a row shows for the gateway it came from. */
+function labelOf(base: string): string {
+  try {
+    return new URL(base).host
+  } catch {
+    return base
+  }
+}
+
+async function readTrace(base: string, signal: AbortSignal): Promise<Trace> {
+  const response = await fetch(`${base}/v1/magpie/trace`, { signal })
   if (!response.ok) throw new Error(`HTTP ${response.status}`)
   return (await response.json()) as Trace
 }
@@ -158,6 +202,7 @@ type UsagePayload = {
 
 const num = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
 
+/** One gateway's rollup for a period, with every model and caller kept so several gateways can be summed. */
 async function readUsage(base: string, period: UsagePeriod, signal: AbortSignal): Promise<TokUsage> {
   // Always a period magpie knows: anything else answers with its 30-day rollup (1.4 MB).
   const response = await fetch(`${base}/v1/magpie/usage?period=${period}`, { signal })
@@ -173,18 +218,12 @@ async function readUsage(base: string, period: UsagePeriod, signal: AbortSignal)
     cost: num(body.cost),
     unpriced: num(body.unpriced),
     sessionCount: num(body.sessionCount),
-    models: (body.models ?? [])
-      .map((model) => ({
-        name: [model.provider, model.model].filter(Boolean).join('/') || '?',
-        calls: num(model.calls),
-        cost: num(model.cost)
-      }))
-      .sort((a, b) => b.cost - a.cost)
-      .slice(0, 5),
-    agents: (body.agents ?? [])
-      .map((agent) => ({ name: agent.id ?? '?', calls: num(agent.calls) }))
-      .sort((a, b) => b.calls - a.calls)
-      .slice(0, 5),
+    models: (body.models ?? []).map((model) => ({
+      name: [model.provider, model.model].filter(Boolean).join('/') || '?',
+      calls: num(model.calls),
+      cost: num(model.cost)
+    })),
+    agents: (body.agents ?? []).map((agent) => ({ name: agent.id ?? '?', calls: num(agent.calls) })),
     fetchedAt: Date.now()
   }
 }
@@ -194,47 +233,108 @@ async function readQuota(base: string, signal: AbortSignal): Promise<string> {
   return response.ok ? (await response.text()).trim() : ''
 }
 
-/** Today's usage and the quota line, refetched at most once a minute; a failure never fails the poll. */
-async function todayUsage(
-  orca: OrcaWorkerApi,
-  gateway: string
-): Promise<{ usage: TokUsage | null; quota: string }> {
-  if (usageCache && usageCache.gateway === gateway && Date.now() - usageCache.at < USAGE_TTL_MS) {
-    return usageCache
-  }
-  const base = gateway.replace(/\/+$/, '')
-  const signal = AbortSignal.timeout(5000)
-  const [usage, quota] = await Promise.all([
-    readUsage(base, 'today', signal).catch((error: unknown) => {
-      const message = error instanceof Error ? error.message : String(error)
-      if (message !== lastUsageError) {
-        lastUsageError = message
-        orca.log(`读取用量失败：${message}`)
+/**
+ * The gateways' rollups as one: every total added up (sessions too, so a session seen on two
+ * machines counts twice), the earliest `since`, models merged by name and callers by id, then the
+ * five costliest models and five busiest callers. Null when no gateway answered.
+ */
+export function mergeUsage(period: UsagePeriod, parts: (TokUsage | null)[]): TokUsage | null {
+  const list = parts.filter((part): part is TokUsage => part !== null)
+  if (list.length === 0) return null
+  const models = new Map<string, { name: string; calls: number; cost: number }>()
+  const agents = new Map<string, { name: string; calls: number }>()
+  const sum = { calls: 0, input: 0, output: 0, cacheRead: 0, cost: 0, unpriced: 0, sessionCount: 0 }
+  let since = ''
+  let sinceAt = Number.POSITIVE_INFINITY
+  for (const part of list) {
+    sum.calls += part.calls
+    sum.input += part.input
+    sum.output += part.output
+    sum.cacheRead += part.cacheRead
+    sum.cost += part.cost
+    sum.unpriced += part.unpriced
+    sum.sessionCount += part.sessionCount
+    const at = Date.parse(part.since)
+    if (part.since !== '' && Number.isFinite(at) && at < sinceAt) {
+      sinceAt = at
+      since = part.since
+    }
+    for (const model of part.models) {
+      const known = models.get(model.name)
+      if (known) {
+        known.calls += model.calls
+        known.cost += model.cost
+      } else {
+        models.set(model.name, { ...model })
       }
-      return null
-    }),
-    readQuota(base, signal).catch(() => '')
-  ])
-  usageCache = { gateway, at: Date.now(), usage, quota }
-  return usageCache
+    }
+    for (const agent of part.agents) {
+      const known = agents.get(agent.name)
+      if (known) known.calls += agent.calls
+      else agents.set(agent.name, { ...agent })
+    }
+  }
+  return {
+    period,
+    since,
+    ...sum,
+    models: [...models.values()].sort((a, b) => b.cost - a.cost).slice(0, 5),
+    agents: [...agents.values()].sort((a, b) => b.calls - a.calls).slice(0, 5),
+    fetchedAt: Date.now()
+  }
 }
 
-async function gatewayOf(orca: OrcaWorkerApi): Promise<string> {
+/** Today's usage and the quota line of each gateway, refetched at most once a minute; a failure never fails the poll. */
+async function todayUsage(orca: OrcaWorkerApi, bases: string[]): Promise<Map<string, UsageEntry>> {
+  const now = Date.now()
+  const entries = await Promise.all(
+    bases.map(async (base): Promise<UsageEntry> => {
+      const cached = usageCache.get(base)
+      if (cached && now - cached.at < USAGE_TTL_MS) return cached
+      let error = ''
+      const [usage, quota] = await Promise.all([
+        readUsage(base, 'today', AbortSignal.timeout(REQUEST_TIMEOUT_MS)).catch((failure: unknown) => {
+          error = messageOf(failure)
+          if (error !== lastUsageError) {
+            lastUsageError = error
+            orca.log(`读取用量失败（${base}）：${error}`)
+          }
+          return null
+        }),
+        readQuota(base, AbortSignal.timeout(REQUEST_TIMEOUT_MS)).catch(() => '')
+      ])
+      const entry: UsageEntry = { at: Date.now(), usage, quota, error }
+      usageCache.set(base, entry)
+      return entry
+    })
+  )
+  return new Map(bases.map((base, index) => [base, entries[index] as UsageEntry]))
+}
+
+async function gatewaySetting(orca: OrcaWorkerApi): Promise<string> {
   const settings = await orca.settings.get()
   return String(settings['gatewayUrl'] ?? '').trim() || DEFAULT_GATEWAY
 }
 
-function snapshot(routes: Route[], gateway: string): TokSnapshot {
+/** What one gateway answered to the trace request. */
+type Traced = { base: string; routes: Route[] | null; error: string }
+
+function snapshot(traced: Traced[]): { rows: TokRow[]; activeCount: number; totalLive: number | null } {
   const now = Date.now()
   const next = new Map<string, Sample>()
   const live: TokRow[] = []
   const done: TokRow[] = []
 
-  for (const route of routes) {
-    const id = String(route.id ?? route.seq ?? '')
-    const { row, sample } = toRow(route, samples.get(id), now)
-    next.set(row.id, sample)
-    ;(row.phase === 'done' ? done : live).push(row)
+  for (const { base, routes } of traced) {
+    if (routes === null) continue
+    const label = labelOf(base)
+    for (const route of routes) {
+      // Route ids are only unique inside one gateway, so the sample key carries the gateway too.
+      const key = `${base}\n${String(route.id ?? route.seq ?? '')}`
+      const { row, sample } = toRow(route, samples.get(key), label, now)
+      next.set(key, sample)
+      ;(row.phase === 'done' ? done : live).push(row)
+    }
   }
   samples = next
 
@@ -245,40 +345,82 @@ function snapshot(routes: Route[], gateway: string): TokSnapshot {
   const rates = streaming.map((row) => row.live).filter((n): n is number => n !== null)
 
   return {
-    ok: true,
     rows,
     activeCount: live.length,
-    totalLive: rates.length > 0 ? rates.reduce((sum, n) => sum + n, 0) : null,
-    gateway,
-    fetchedAt: now
+    totalLive: rates.length > 0 ? rates.reduce((sum, n) => sum + n, 0) : null
   }
 }
 
-function failed(reason: 'gateway_down' | 'gateway_error', message: string, gateway: string): TokSnapshot {
-  return { ok: false, reason, message, rows: [], activeCount: 0, totalLive: null, gateway, fetchedAt: Date.now() }
+function failed(
+  reason: 'gateway_down' | 'gateway_error',
+  message: string,
+  gateway: string,
+  gateways: TokGateway[]
+): TokSnapshot {
+  return { ok: false, reason, message, rows: [], activeCount: 0, totalLive: null, gateway, gateways, fetchedAt: Date.now() }
 }
 
 async function collect(orca: OrcaWorkerApi): Promise<TokSnapshot> {
-  const gateway = await gatewayOf(orca)
-  try {
-    const trace = await readTrace(gateway, AbortSignal.timeout(5000))
-    const result = snapshot(trace.routes ?? [], gateway)
-    const { usage, quota } = await todayUsage(orca, gateway)
-    if (lastError !== '') {
-      lastError = ''
-      orca.log('网关恢复')
-    }
-    return { ...result, usage, quota }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
+  const bases = parseGateways(await gatewaySetting(orca))
+  const gateway = bases.join(', ')
+  const traced = await Promise.all(
+    bases.map(async (base): Promise<Traced> => {
+      try {
+        const trace = await readTrace(base, AbortSignal.timeout(REQUEST_TIMEOUT_MS))
+        if (lastError.delete(base)) orca.log(`网关恢复：${base}`)
+        return { base, routes: trace.routes ?? [], error: '' }
+      } catch (error) {
+        const message = messageOf(error)
+        if (lastError.get(base) !== message) {
+          lastError.set(base, message)
+          orca.log(`读取 magpie 失败（${base}）：${message}`)
+        }
+        return { base, routes: null, error: message }
+      }
+    })
+  )
+  const up = traced.filter((entry) => entry.routes !== null)
+
+  // Nothing to show when not one gateway answered; the reason is the first one's, as it always was.
+  if (up.length === 0) {
+    const message = traced[0]?.error ?? 'fetch failed'
     const reason = /fetch failed|ECONNREFUSED|ENOTFOUND|other side closed/i.test(message)
       ? 'gateway_down'
       : 'gateway_error'
-    if (message !== lastError) {
-      lastError = message
-      orca.log(`读取 magpie 失败：${message}`)
+    return failed(reason, message, gateway, traced.map((entry) => ({ url: entry.base, ok: false, error: entry.error })))
+  }
+
+  const entries = await todayUsage(
+    orca,
+    up.map((entry) => entry.base)
+  )
+  const gateways: TokGateway[] = traced.map((entry) => {
+    const usage = entries.get(entry.base)
+    if (entry.routes === null) return { url: entry.base, ok: false, error: entry.error, usageError: entry.error }
+    return {
+      url: entry.base,
+      ok: true,
+      ...(usage && usage.error !== '' ? { usageError: usage.error } : {})
     }
-    return failed(reason, message, gateway)
+  })
+  const quota = up
+    .map((entry) => {
+      const line = entries.get(entry.base)?.quota ?? ''
+      if (line === '') return ''
+      return bases.length > 1 ? `${labelOf(entry.base)} · ${line}` : line
+    })
+    .filter((line) => line !== '')
+  return {
+    ok: true,
+    ...snapshot(up),
+    gateway,
+    gateways,
+    usage: mergeUsage(
+      'today',
+      up.map((entry) => entries.get(entry.base)?.usage ?? null)
+    ),
+    quota: quota.join('\n'),
+    fetchedAt: Date.now()
   }
 }
 
@@ -372,19 +514,28 @@ async function revealPanel(orca: OrcaWorkerApi): Promise<void> {
 export default function activate(orca: OrcaWorkerApi): void {
   stopped = false
   orca.panels.handle('toks.snapshot', async () => collect(orca))
-  orca.panels.handle('toks.usage', async (input, context) => {
+  orca.panels.handle('toks.usage', async (input) => {
     const period = PERIODS.includes(input?.period) ? input.period : 'today'
-    const gateway = await gatewayOf(orca)
-    if (period === 'today') return (await todayUsage(orca, gateway)).usage
-    try {
-      return await readUsage(gateway.replace(/\/+$/, ''), period, context.signal)
-    } catch (error) {
-      orca.log(`读取 ${period} 用量失败：${error instanceof Error ? error.message : String(error)}`)
-      return null
+    const bases = parseGateways(await gatewaySetting(orca))
+    if (period === 'today') {
+      const entries = await todayUsage(orca, bases)
+      return mergeUsage(
+        'today',
+        bases.map((base) => entries.get(base)?.usage ?? null)
+      )
     }
+    const parts = await Promise.all(
+      bases.map((base) =>
+        readUsage(base, period, AbortSignal.timeout(REQUEST_TIMEOUT_MS)).catch((error: unknown) => {
+          orca.log(`读取 ${period} 用量失败（${base}）：${messageOf(error)}`)
+          return null
+        })
+      )
+    )
+    return mergeUsage(period, parts)
   })
   cmdSub = orca.commands.register(COMMAND_ID, async () => {
-    usageCache = null // a click means "now"
+    usageCache = new Map() // a click means "now"
     const result = await collect(orca)
     await updateStatusBar(orca, result)
     orca.panels.post('toks.changed', result)
@@ -411,5 +562,6 @@ export function deactivate(): void {
   cmdSub?.dispose()
   cmdSub = undefined
   samples = new Map()
-  usageCache = null
+  usageCache = new Map()
+  lastError.clear()
 }

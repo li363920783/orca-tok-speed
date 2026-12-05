@@ -24,6 +24,7 @@ const streaming: TokSnapshot = {
   fetchedAt: 1,
   activeCount: 2,
   totalLive: 160,
+  gateways: [{ url: 'http://127.0.0.1:3425', ok: true }],
   usage: today,
   quota: 'opencode-go 5h 0% 7d 100% Month 50%',
   rows: [
@@ -41,7 +42,8 @@ const streaming: TokSnapshot = {
       peak: 140,
       out: 900,
       lastAt: 1,
-      startedAt: 1
+      startedAt: 1,
+      gateway: '127.0.0.1:3425'
     },
     {
       id: 'b',
@@ -57,7 +59,8 @@ const streaming: TokSnapshot = {
       peak: null,
       out: 0,
       lastAt: 1,
-      startedAt: 1
+      startedAt: 1,
+      gateway: '127.0.0.1:3425'
     },
     {
       id: 'c',
@@ -73,7 +76,8 @@ const streaming: TokSnapshot = {
       peak: null,
       out: 900,
       lastAt: 1,
-      startedAt: 1
+      startedAt: 1,
+      gateway: '127.0.0.1:3425'
     }
   ]
 }
@@ -136,6 +140,7 @@ test('says so when the gateway is down', async () => {
         activeCount: 0,
         totalLive: null,
         gateway: 'http://127.0.0.1:3425',
+        gateways: [{ url: 'http://127.0.0.1:3425', ok: false, error: 'fetch failed' }],
         fetchedAt: 1
       }
     }
@@ -143,5 +148,30 @@ test('says so when the gateway is down', async () => {
   const view = await mount(panel, { host })
   assert.match(view.summary().join('\n'), /连不上本地网关/)
   assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('shows which gateway a row came from, how many gateways there are, and the ones that do not answer', async () => {
+  const host = mockHost({
+    requests: {
+      'toks.snapshot': {
+        ...streaming,
+        gateways: [
+          { url: 'http://a.test:3425', ok: true },
+          { url: 'http://b.test:3425', ok: false, error: 'fetch failed' }
+        ],
+        quota: 'a.test:3425 · opencode-go 5h 0% 7d 100% Month 50%'
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+
+  assert.ok(view.find({ text: /127\.0\.0\.1:3425 · demo\/repo/ }), 'row labelled with its gateway')
+  assert.ok(view.find({ text: /2 个网关 · 2 个进行中/ }), 'gateway count drawn')
+  assert.ok(view.find({ text: /连不上 http:\/\/b\.test:3425：fetch failed/ }), 'the dead gateway is named')
+  assert.ok(view.find({ text: /配额：\s*a\.test:3425 · opencode-go/ }), 'quota line labelled')
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
