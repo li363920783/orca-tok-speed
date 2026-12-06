@@ -401,6 +401,113 @@ test('every gateway down keeps gateway_down', async () => {
   }
 })
 
+test('sessions fold every call of a session, and take the newest folder as the name', () => {
+  const row = (over: Partial<import('./protocol').TokRow>): import('./protocol').TokRow => ({
+    id: 'r',
+    session: 's',
+    agent: null,
+    folder: null,
+    model: 'GLM-5.3',
+    effort: null,
+    provider: null,
+    phase: 'streaming',
+    live: 10,
+    decode: null,
+    peak: null,
+    out: 0,
+    lastAt: 0,
+    startedAt: 0,
+    gateway: 'gw',
+    ...over
+  })
+  const sessions = main.foldSessions(
+    [
+      row({ id: '1', session: 'a', folder: 'old/repo', lastAt: 100, live: 10 }),
+      row({ id: '2', session: 'a', folder: 'new/repo', lastAt: 300, live: 40, model: 'DeepSeek V4.1' }),
+      row({ id: '3', session: 'a', lastAt: 200, phase: 'thinking', live: null }),
+      row({ id: '4', session: 'b', folder: null, lastAt: 50, phase: 'done', live: null, decode: 90, model: 'GLM-5.3' }),
+      row({ id: '5', session: '', lastAt: 0 })
+    ],
+    new Set(['b'])
+  )
+  assert.deepEqual(
+    sessions.map((session) => [session.id, session.name, session.active, session.live, session.current]),
+    [
+      ['b', 'b', 0, null, true], // the focused session first, even with nothing running
+      ['a', 'new/repo', 3, 50, false] // 10 + 40, calls folded; the folder of the newest call
+    ]
+  )
+  assert.deepEqual(sessions[1]?.models, ['DeepSeek V4.1', 'GLM-5.3'])
+})
+
+test('a session with no matching agent and a failing agents.list both leave the sessions whole', async () => {
+  try {
+    const t0 = Date.now() - 5_000
+    stubTrace([
+      { id: 1, time: new Date(t0).toISOString(), session: 'sess-a', folder: 'demo/repo', group: { name: 'GLM-5.3' }, done: false, contentAt: t0 + 4000, estTok: 100 },
+      { id: 2, time: new Date(t0).toISOString(), session: 'sess-b', group: { name: 'DeepSeek V4.1' }, done: true, ms: 6000, ttft: 1000, out: 900 }
+    ])
+    // The host knows the sessions but none is working in them: no marker, nothing guessed.
+    const unmatched = mockHost({
+      settings: { gatewayUrl: 'http://gw.test' },
+      results: { 'agents.list': { agents: [{ terminalId: null, title: null, agent: 'claude', state: 'working', stateStartedAt: 0, sessionId: 'orca-session' }] } }
+    })
+    let view = await (await mountWorker(main, { host: unmatched })).request('toks.snapshot')
+    assert.deepEqual(view.sessions.map((session) => session.id).sort(), ['sess-a', 'sess-b'])
+    assert.deepEqual(view.sessions.map((session) => session.current), [false, false])
+    assert.equal(view.rows.length, 2, 'the rows are untouched')
+
+    // agents.list throwing (no capability, an older Orca) is swallowed: sessions still complete.
+    const broken = mockHost({
+      settings: { gatewayUrl: 'http://gw.test' },
+      results: {
+        'agents.list': () => {
+          throw new Error('capability_denied')
+        }
+      }
+    })
+    const worker = await mountWorker(main, { host: broken })
+    view = await worker.request('toks.snapshot')
+    assert.equal(view.ok, true)
+    assert.deepEqual(view.sessions.map((session) => session.name).sort(), ['demo/repo', 'sess-b'])
+    assert.ok(worker.logs.some((line) => line.includes('读取当前会话失败')), 'logged once, not thrown')
+    await worker.deactivate()
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test('the session a working agent is in is marked and sorted first', async () => {
+  try {
+    const t0 = Date.now() - 5_000
+    stubTrace([
+      { id: 1, time: new Date(t0).toISOString(), session: 'sess-a', folder: 'demo/a', group: { name: 'GLM-5.3' }, done: false, contentAt: t0 + 4000, estTok: 100 },
+      { id: 2, time: new Date(t0).toISOString(), session: 'sess-b', folder: 'demo/b', group: { name: 'DeepSeek V4.1' }, done: false, contentAt: t0 + 4000, estTok: 100 }
+    ])
+    const host = mockHost({
+      settings: { gatewayUrl: 'http://gw.test' },
+      results: {
+        'agents.list': {
+          agents: [
+            { terminalId: null, title: null, agent: 'claude', state: 'working', stateStartedAt: 0, sessionId: 'sess-b' },
+            { terminalId: null, title: null, agent: 'claude', state: 'done', stateStartedAt: 0, sessionId: 'sess-a' }
+          ]
+        }
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    const view = await worker.request('toks.snapshot')
+    assert.equal(host.refusals.length, 0, 'agent:read is declared in the manifest')
+    assert.deepEqual(view.sessions.map((session) => [session.id, session.current]), [
+      ['sess-b', true],
+      ['sess-a', false]
+    ])
+    await worker.deactivate()
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
 test("each gateway's usage is cached on its own, a failed fetch included", async () => {
   try {
     const urls: string[] = []

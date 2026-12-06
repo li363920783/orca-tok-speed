@@ -27,6 +27,10 @@ const streaming: TokSnapshot = {
   gateways: [{ url: 'http://127.0.0.1:3425', ok: true }],
   usage: today,
   quota: 'opencode-go 5h 0% 7d 100% Month 50%',
+  sessions: [
+    { id: 'a', name: 'demo/repo', models: ['GLM-5.3', 'DeepSeek V4.1'], active: 2, live: 120, lastAt: 1, current: true },
+    { id: 'c', name: 'c0ffee12', models: ['GLM-5.3'], active: 0, live: null, lastAt: 0, current: false }
+  ],
   rows: [
     {
       id: 'a',
@@ -139,6 +143,7 @@ test('says so when the gateway is down', async () => {
         rows: [],
         activeCount: 0,
         totalLive: null,
+        sessions: [],
         gateway: 'http://127.0.0.1:3425',
         gateways: [{ url: 'http://127.0.0.1:3425', ok: false, error: 'fetch failed' }],
         fetchedAt: 1
@@ -148,6 +153,22 @@ test('says so when the gateway is down', async () => {
   const view = await mount(panel, { host })
   assert.match(view.summary().join('\n'), /连不上本地网关/)
   assert.deepEqual(view.errors, [])
+  await view.unmount()
+})
+
+test('folds the calls into sessions, the focused one first', async () => {
+  const host = mockHost({ requests: { 'toks.snapshot': streaming } })
+  const view = await mount(panel, { host })
+
+  assert.ok(view.find({ text: '按会话' }), 'session block drawn')
+  assert.ok(view.find({ type: 'Badge', text: '当前会话' }), 'current session marked')
+  assert.ok(view.find({ text: 'GLM-5.3 + DeepSeek V4.1 · 2 个进行中' }), 'models and active calls')
+  assert.ok(view.find({ text: '120 tok/s' }), 'session rate drawn')
+  assert.ok(view.find({ text: 'GLM-5.3 · 已完成' }), 'a finished session with no folder shows its short id')
+  assert.ok(view.find({ text: /1 个网关 · 2 个进行中/ }), 'the global total stays')
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
 

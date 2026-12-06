@@ -16,7 +16,7 @@
 import { execFile } from 'node:child_process'
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { TokGateway, TokRow, TokSnapshot, TokUsage, UsagePeriod } from './protocol'
+import type { TokGateway, TokRow, TokSession, TokSnapshot, TokUsage, UsagePeriod } from './protocol'
 
 const STATUS_BAR_ID = 'tok-speed'
 const COMMAND_ID = 'tok-speed.usage'
@@ -33,6 +33,12 @@ const USAGE_TTL_MS = 60_000
 const REQUEST_TIMEOUT_MS = 4000
 /** More addresses than this in the setting are ignored. */
 const MAX_GATEWAYS = 8
+/** Sessions shown only for their recent work: this many finished ones, and no more. */
+const DONE_SESSIONS = 5
+/** A host call that hangs must not hold the poll. */
+const HOST_TIMEOUT_MS = 1000
+/** An `agents.list` failure is logged this often at most. */
+const AGENT_ERROR_MS = 60_000
 const PERIODS: UsagePeriod[] = ['today', '7d', '30d']
 
 type Route = {
@@ -77,6 +83,8 @@ const lastError = new Map<string, string>()
 let lastUsageError = ''
 /** Today's usage and quota per gateway, each good for USAGE_TTL_MS. */
 let usageCache = new Map<string, UsageEntry>()
+/** When an `agents.list` failure was last logged, so a host without the capability does not flood the log. */
+let lastAgentErrorAt = 0
 
 /** Orca or the tests turn the poll off; the panel still answers on request. */
 export function setPollingEnabled(enabled: boolean): void {
@@ -319,11 +327,73 @@ async function gatewaySetting(orca: OrcaWorkerApi): Promise<string> {
 /** What one gateway answered to the trace request. */
 type Traced = { base: string; routes: Route[] | null; error: string }
 
-function snapshot(traced: Traced[]): { rows: TokRow[]; activeCount: number; totalLive: number | null } {
+/**
+ * The calls folded by session: every session with a call in progress, plus the DONE_SESSIONS most
+ * recently active of the rest. Sorted with the focused one first, then by live rate, then by
+ * recency. A call with no session is left out; it still has its own row.
+ */
+export function foldSessions(rows: TokRow[], current: Set<string>): TokSession[] {
+  const byId = new Map<string, TokRow[]>()
+  for (const row of rows) {
+    if (row.session === '') continue
+    const list = byId.get(row.session)
+    if (list) list.push(row)
+    else byId.set(row.session, [row])
+  }
+  const sessions: TokSession[] = []
+  for (const [id, list] of byId) {
+    list.sort((a, b) => b.lastAt - a.lastAt)
+    const rates = list.map((row) => row.live).filter((n): n is number => n !== null)
+    const models: string[] = []
+    for (const row of list) if (!models.includes(row.model)) models.push(row.model)
+    sessions.push({
+      id,
+      name: list.find((row) => row.folder)?.folder ?? id.slice(0, 8),
+      models,
+      active: list.filter((row) => row.phase !== 'done').length,
+      live: rates.length > 0 ? rates.reduce((sum, n) => sum + n, 0) : null,
+      lastAt: list[0]?.lastAt ?? 0,
+      current: current.has(id)
+    })
+  }
+  const finished = sessions
+    .filter((session) => session.active === 0)
+    .sort((a, b) => b.lastAt - a.lastAt)
+    .slice(0, DONE_SESSIONS)
+  return [...sessions.filter((session) => session.active > 0), ...finished].sort(
+    (a, b) => Number(b.current) - Number(a.current) || (b.live ?? -1) - (a.live ?? -1) || b.lastAt - a.lastAt
+  )
+}
+
+/** The session ids of the focused workspace's working (or blocked) agents; empty when Orca cannot say. */
+async function currentSessions(orca: OrcaWorkerApi): Promise<Set<string>> {
+  const ids = new Set<string>()
+  if (!orca.host.has('agents.list')) return ids
+  try {
+    const answer = await orca.host.call('agents.list', undefined, { signal: AbortSignal.timeout(HOST_TIMEOUT_MS) })
+    for (const agent of answer.agents) {
+      if ((agent.state === 'working' || agent.state === 'blocked') && agent.sessionId) ids.add(agent.sessionId)
+    }
+  } catch (error) {
+    // No capability, no host support or a foreign session id: the marker just does not show.
+    const now = Date.now()
+    if (now - lastAgentErrorAt >= AGENT_ERROR_MS) {
+      lastAgentErrorAt = now
+      orca.log(`读取当前会话失败：${messageOf(error)}`)
+    }
+  }
+  return ids
+}
+
+function snapshot(
+  traced: Traced[],
+  current: Set<string>
+): { rows: TokRow[]; activeCount: number; totalLive: number | null; sessions: TokSession[] } {
   const now = Date.now()
   const next = new Map<string, Sample>()
   const live: TokRow[] = []
   const done: TokRow[] = []
+  const all: TokRow[] = []
 
   for (const { base, routes } of traced) {
     if (routes === null) continue
@@ -333,6 +403,7 @@ function snapshot(traced: Traced[]): { rows: TokRow[]; activeCount: number; tota
       const key = `${base}\n${String(route.id ?? route.seq ?? '')}`
       const { row, sample } = toRow(route, samples.get(key), label, now)
       next.set(key, sample)
+      all.push(row)
       ;(row.phase === 'done' ? done : live).push(row)
     }
   }
@@ -347,7 +418,8 @@ function snapshot(traced: Traced[]): { rows: TokRow[]; activeCount: number; tota
   return {
     rows,
     activeCount: live.length,
-    totalLive: rates.length > 0 ? rates.reduce((sum, n) => sum + n, 0) : null
+    totalLive: rates.length > 0 ? rates.reduce((sum, n) => sum + n, 0) : null,
+    sessions: foldSessions(all, current)
   }
 }
 
@@ -357,7 +429,18 @@ function failed(
   gateway: string,
   gateways: TokGateway[]
 ): TokSnapshot {
-  return { ok: false, reason, message, rows: [], activeCount: 0, totalLive: null, gateway, gateways, fetchedAt: Date.now() }
+  return {
+    ok: false,
+    reason,
+    message,
+    rows: [],
+    activeCount: 0,
+    totalLive: null,
+    sessions: [],
+    gateway,
+    gateways,
+    fetchedAt: Date.now()
+  }
 }
 
 async function collect(orca: OrcaWorkerApi): Promise<TokSnapshot> {
@@ -390,10 +473,13 @@ async function collect(orca: OrcaWorkerApi): Promise<TokSnapshot> {
     return failed(reason, message, gateway, traced.map((entry) => ({ url: entry.base, ok: false, error: entry.error })))
   }
 
-  const entries = await todayUsage(
-    orca,
-    up.map((entry) => entry.base)
-  )
+  const [entries, current] = await Promise.all([
+    todayUsage(
+      orca,
+      up.map((entry) => entry.base)
+    ),
+    currentSessions(orca)
+  ])
   const gateways: TokGateway[] = traced.map((entry) => {
     const usage = entries.get(entry.base)
     if (entry.routes === null) return { url: entry.base, ok: false, error: entry.error, usageError: entry.error }
@@ -412,7 +498,7 @@ async function collect(orca: OrcaWorkerApi): Promise<TokSnapshot> {
     .filter((line) => line !== '')
   return {
     ok: true,
-    ...snapshot(up),
+    ...snapshot(up, current),
     gateway,
     gateways,
     usage: mergeUsage(

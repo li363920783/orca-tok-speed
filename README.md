@@ -10,7 +10,8 @@ orca plugin install li363920783/orca-tok-speed
 ```
 
 它按 `trusted-worker` 运行，Orca 会先列出它要的权限，确认后带 `--approve <fingerprint>` 再执行一次
-（退出码 3 = 需要确认）。只申请 `settings:own`（记住网关地址和刷新间隔），不联网到任何外部服务。
+（退出码 3 = 需要确认）。申请 `settings:own`（记住网关地址和刷新间隔）和 `agent:read`（读当前工作区有哪些 agent 在跑，
+用来标出「当前会话」；v0.4.0 起，从旧版升级需要再确认一次），不联网到任何外部服务。
 
 也可以在 Orca 桌面版 Settings → Plugins → Install from Git 里填仓库地址。
 该插件已打上 `orca-plugin` 主题和 `vX.Y.Z` 标签，通常一小时内出现在
@@ -31,6 +32,13 @@ orca plugin install li363920783/orca-tok-speed
 - **已完成**：精确的 `out / (ms - ttft)` → 每一步的真实解码速度。
 - 模型名、effort、provider、会话目录（folder）一并带出，能认出是哪个会话/工作区在跑。
 - 网关连不上时面板给出提示，状态栏显示 `tok/s –`。
+
+**按会话**（面板上方「按会话」）把每条 route 按 magpie 的 `session` 聚合成一行：名称取该会话最近一条带 folder 的 route 的 folder
+（没有就用会话 id 前 8 位），带模型名（多于两个时列前两个 + `+N`）、进行中调用数、实时 tok/s 合计和最近活跃时间。
+只列有调用在跑的会话，外加最近完成的至多 5 个；排序为实时速率降序、其次最近活跃。
+
+当前聚焦工作区里 `working`/`blocked` 的 agent（宿主 `agents.list`，需要 `agent:read`）如果其 `sessionId` 能对上
+trace 里的 `session`，该会话标「当前会话」并置顶。对不上、宿主不提供或调用出错时只是不显示这个标记，不影响其余会话。
 
 **用量**（面板底部「用量」，今日 / 7 天 / 30 天）来自同一网关，无需密钥：
 

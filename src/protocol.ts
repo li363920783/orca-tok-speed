@@ -51,6 +51,24 @@ export type TokUsage = {
   fetchedAt: number
 }
 
+/** One Claude Code session (magpie's `session`), its calls folded into one line. */
+export type TokSession = {
+  /** magpie's session id. */
+  id: string
+  /** The folder of its newest call that has one, else the id's first 8 characters. */
+  name: string
+  /** Distinct model names, newest call first. */
+  models: string[]
+  /** Calls of this session still in progress. */
+  active: number
+  /** Sum of its streaming calls' live rates; null when none is streaming. */
+  live: number | null
+  /** Epoch ms of its last activity. */
+  lastAt: number
+  /** The session the focused workspace's working agents are in; false when that cannot be told. */
+  current: boolean
+}
+
 /** One of the configured gateways, and what happened when it was asked. */
 export type TokGateway = {
   url: string
@@ -72,6 +90,8 @@ export type TokSnapshot = {
   activeCount: number
   /** Sum of the live rates of every streaming call, across every gateway. */
   totalLive: number | null
+  /** The calls folded by session: the active ones, then up to five recently finished. */
+  sessions: TokSession[]
   /** Every configured gateway, comma separated. */
   gateway: string
   /** Each configured gateway and whether it answered. */

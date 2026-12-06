@@ -17,7 +17,7 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { TokRow, TokSnapshot, TokUsage, UsagePeriod } from './protocol'
+import type { TokRow, TokSession, TokSnapshot, TokUsage, UsagePeriod } from './protocol'
 
 /** What the worker last reported; null until it answers. */
 const snapshot = atom<TokSnapshot | null>(null)
@@ -87,6 +87,35 @@ function RowView({ row }: { row: TokRow }) {
         </Text>
       ) : null}
     </Stack>
+  )
+}
+
+/** Up to two model names, then "+N" for the rest. */
+function modelsOf(session: TokSession): string {
+  const names = session.models.slice(0, 2).join(' + ')
+  const rest = session.models.length - 2
+  return rest > 0 ? `${names} +${rest}` : names
+}
+
+function SessionView({ session }: { session: TokSession }) {
+  const rate = session.live !== null ? `${decimals(session.live)} tok/s` : session.active > 0 ? '采集中' : '—'
+  return (
+    <Row justify="between" align="center" gap="sm">
+      <Stack gap="none">
+        <Row gap="xs" align="center">
+          <Text weight={session.current ? 'semibold' : 'medium'} tone={session.current ? 'accent' : undefined} truncate>
+            {session.name}
+          </Text>
+          {session.current ? <Badge tone="accent">当前会话</Badge> : null}
+        </Row>
+        <Text muted size="xs" truncate>
+          {modelsOf(session)} · {session.active > 0 ? `${session.active} 个进行中` : '已完成'}
+        </Text>
+      </Stack>
+      <Text tone={session.live !== null ? 'accent' : undefined} size="xs">
+        {rate}
+      </Text>
+    </Row>
   )
 }
 
@@ -218,6 +247,18 @@ export default function Panel() {
           {data.totalLive !== null ? `合计 ${decimals(data.totalLive)} tok/s` : '空闲'}
         </Badge>
       </Row>
+
+      {data.sessions.length > 0 ? (
+        <Stack gap="sm">
+          <Text muted size="xs" weight="medium">
+            按会话
+          </Text>
+          {data.sessions.map((session) => (
+            <SessionView session={session} key={session.id} />
+          ))}
+          <Separator />
+        </Stack>
+      ) : null}
 
       {active.length === 0 ? (
         <EmptyState title="当前没有模型在生成" description="按设置的间隔刷新；生成时会显示实时 tok/s。" icon="gauge" />
